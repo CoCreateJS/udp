@@ -3,7 +3,16 @@
   "displayName": "CoCreate UDP",
   "version": "1.0.0",
   "description": "Native UDP sockets and datagram proxying for CoCreate servers.",
-  "keywords": ["cocreate", "udp", "datagram", "proxy", "server"],
+  "keywords": [
+    "javascript",
+    "nodejs",
+    "udp",
+    "networking",
+    "datagram",
+    "proxy",
+    "server",
+    "cocreatejs"
+  ],
   "publishConfig": { "access": "public" },
   "repository": { "type": "git", "url": "git+https://github.com/CoCreateJS/udp.git" },
   "author": "CoCreate LLC",
