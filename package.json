@@ -36,7 +36,7 @@
     ".": "./src/index.js"
   },
   "dependencies": {
-    "@cocreate/utils": "^3.0.0"
+    "@cocreate/utils": "^3.1.0"
   },
   "devDependencies": {
     "webpack": "^5.101.3",
