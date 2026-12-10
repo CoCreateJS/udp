@@ -1,7 +1,7 @@
 {
   "name": "@cocreate/udp",
   "displayName": "CoCreate UDP",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Native UDP sockets and datagram proxying for CoCreate servers.",
   "keywords": [
     "javascript",

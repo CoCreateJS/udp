@@ -1,3 +1,11 @@
+## [1.0.1](https://github.com/CoCreateJS/udp/compare/v1.0.0...v1.0.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* preserve UDP request payloads ([98b3712](https://github.com/CoCreateJS/udp/commit/98b371259b844599fc224a58e16fb4eb49fb2184))
+* update dependencies and release automation ([21ae384](https://github.com/CoCreateJS/udp/commit/21ae38437a8cfb583e9ad30d3d07a66e6039787b))
+
 # 1.0.0 (2026-12-06)
 
 
