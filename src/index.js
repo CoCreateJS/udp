@@ -35,7 +35,7 @@ async function init(server) {
         if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return Promise.reject(new RangeError('UDP timeout must be positive.'));
         if (!Buffer.isBuffer(message) && !(message instanceof Uint8Array))
             return Promise.reject(new TypeError('UDP message must be a Buffer or Uint8Array.'));
-        const payload = Buffer.from(message.buffer, message.byteOffset, message.byteLength);
+        const payload = Buffer.from(message);
 
         return lookup(host.trim(), { all: true, verbatim: true }).then(addresses => new Promise((resolve, reject) => {
             if (closing) return reject(new Error('UDP module is closing.'));
