@@ -60,8 +60,8 @@ async function init(server) {
     let cordoned = false;
     let peerCursor = 0;
 
-    const isCordoned = () => Boolean(cordoned || server.state?.isCordon ||
-        server.state?.isCordoned || server.state?.isDraining || server.state?.isShuttingDown);
+    const onCordon = ({ value }) => { cordoned = Boolean(value); };
+    if (typeof server.on === 'function') server.on('state.cordon', onCordon);
 
     function send({ host, port, message, timeout = 5000 } = {}) {
         if (closing) return Promise.reject(new Error('UDP module is closing.'));
@@ -125,7 +125,7 @@ async function init(server) {
         Object.defineProperty(api, key, { value: socket, enumerable: true, configurable: true });
         const nativeEmit = socket.emit;
         socket.emit = function (event, ...args) {
-            if (event === 'message' && isCordoned()) return true;
+            if (event === 'message' && cordoned) return true;
             if (event === 'message' && server.isProxy !== false && server.state?.isProxy) {
                 void forward(socket, args[0], args[1], key).catch(error => server.emit?.('udpError', error));
                 return true;
@@ -186,6 +186,7 @@ async function init(server) {
     server.udp = api;
     const close = () => {
         closing = true;
+        if (typeof server.off === 'function') server.off('state.cordon', onCordon);
         for (const flow of associations.values()) { clearTimeout(flow.timer); try { flow.upstream.close(); } catch {} }
         associations.clear();
         for (const socket of temporarySockets) { try { socket.close(); } catch {} }
