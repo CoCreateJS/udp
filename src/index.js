@@ -60,6 +60,9 @@ async function init(server) {
     let cordoned = false;
     let peerCursor = 0;
 
+    const isCordoned = () => Boolean(cordoned || server.state?.isCordon ||
+        server.state?.isCordoned || server.state?.isDraining || server.state?.isShuttingDown);
+
     function send({ host, port, message, timeout = 5000 } = {}) {
         if (closing) return Promise.reject(new Error('UDP module is closing.'));
         if (typeof host !== 'string' || !host.trim()) return Promise.reject(new TypeError('UDP destination host is required.'));
@@ -122,7 +125,7 @@ async function init(server) {
         Object.defineProperty(api, key, { value: socket, enumerable: true, configurable: true });
         const nativeEmit = socket.emit;
         socket.emit = function (event, ...args) {
-            if (event === 'message' && (cordoned || server.state?.isCordon || server.state?.isDraining || server.state?.isShuttingDown)) return true;
+            if (event === 'message' && isCordoned()) return true;
             if (event === 'message' && server.isProxy !== false && server.state?.isProxy) {
                 void forward(socket, args[0], args[1], key).catch(error => server.emit?.('udpError', error));
                 return true;
