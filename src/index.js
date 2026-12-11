@@ -1,7 +1,6 @@
 import dgram from 'node:dgram';
 import os from 'node:os';
 import { lookup } from 'node:dns/promises';
-import { serverIdentity } from '@cocreate/utils';
 
 const DEFAULT_CONFIG = {
     enabled: true,
@@ -41,7 +40,7 @@ function getUnambiguousLocalIP() {
 async function loadPeers(server, filter) {
     const response = await server.db.execute({ execute: 'db.object.read', array: 'servers', filter,
         organizationId: server.organizationId, host: server.host });
-    return (response?.object || []).filter(peer => serverIdentity(peer) && serverIdentity(peer) !== server.id && peer.ip &&
+    return (response?.object || []).filter(peer => peer.uuid && peer.uuid !== server.id && peer.ip &&
         !peer.state?.isDNS && !peer.state?.isProxy).map(peer => peer.ip);
 }
 
