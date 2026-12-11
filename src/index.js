@@ -52,6 +52,9 @@ async function init(server) {
         await getRouteAddress('udp4', '1.1.1.1') ||
         await getRouteAddress('udp6', '2606:4700:4700::1111') ||
         getUnambiguousLocalIP();
+    const configuredProxy = server.config?.get?.('isProxy');
+    if (server.isProxy == null && configuredProxy != null)
+        server.isProxy = configuredProxy === true || configuredProxy === 'true';
     const config = { ...DEFAULT_CONFIG, ...server.config?.get?.('udp') };
     const enabled = (server.isWorker ?? true) && config.enabled !== false;
     const api = { config, enabled };
@@ -131,7 +134,7 @@ async function init(server) {
         const nativeEmit = socket.emit;
         socket.emit = function (event, ...args) {
             if (event === 'message' && cordoned) return true;
-            if (event === 'message' && server.isProxy !== false && server.state?.isProxy) {
+            if (event === 'message' && (server.isProxy === true || (server.isProxy !== false && server.state?.isProxy))) {
                 void forward(socket, args[0], args[1], key).catch(error => server.emit?.('udpError', error));
                 return true;
             }
