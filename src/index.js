@@ -8,13 +8,30 @@ const DEFAULT_UDP_CONFIG = {
     enabled: true,
     timeout: 30000,
     proxy: [
-        { execute: 'db.object.read', array: 'servers', filter: {
-            query: { uuid: '$server.id', 'state.isProxy': false, 'primary.status': 'running' }, limit: 1
-        } },
-        { execute: 'db.object.read', array: 'servers', filter: {
-            query: { 'state.isProxy': false, 'primary.status': 'running' },
-            sort: [{ key: 'uuid', direction: 'asc' }], limit: 0
-        } }
+        {
+            execute: 'db.object.read',
+            array: 'servers',
+            filter: {
+                query: {
+                    uuid: '$server.id',
+                    'state.isProxy': false,
+                    'primary.status': 'running'
+                },
+                limit: 1
+            }
+        },
+        {
+            execute: 'db.object.read',
+            array: 'servers',
+            filter: {
+                query: {
+                    'state.isProxy': false,
+                    'primary.status': 'running'
+                },
+                sort: [{ key: 'uuid', direction: 'asc' }],
+                limit: 0
+            }
+        }
     ]
 };
 
@@ -48,7 +65,8 @@ function getUnambiguousLocalIP() {
     return new Set(addresses).size === 1 ? addresses[0] : null;
 }
 
-async function* resolveProxyDestinations(server, proxy) {
+/** Execute ordered routing queries without imposing a platform scope. */
+export async function* resolveProxyDestinations(server, proxy) {
     for (const query of proxy) {
         const response = await server.db.execute(query);
         if (response?.success === false || response?.error?.length) throw new Error('UDP routing query failed.');
@@ -64,9 +82,11 @@ async function init(server) {
         await getRouteAddress('udp6', '2606:4700:4700::1111') ||
         getUnambiguousLocalIP();
     const udpConfig = dotNotationToObject(structuredClone(server.config?.get?.('udp') || {}), structuredClone(DEFAULT_UDP_CONFIG));
-    const enabled = (server.isWorker ?? true) && udpConfig.enabled !== false;
-    const udp = { config: udpConfig, enabled };
-    if (!enabled) return udp;
+    const udp = {
+        config: udpConfig,
+        enabled: (server.isWorker ?? true) && udpConfig.enabled !== false
+    };
+    if (!udp.enabled) return udp;
     Object.assign(udp, { createServer, send });
     const sockets = new Set();
     const temporarySockets = new Set();
@@ -159,72 +179,68 @@ async function init(server) {
     async function forward(listener, packet, client, port, nativeEmit) {
         const endpoint = `${port}|${client.address}|${client.port}|${client.family}`;
         if (closing || cordoned || !sockets.has(listener)) return;
-        let flow = associations.get(endpoint);
-        // On recovery, new datagrams use the routing policy again.
-        if (!server.state?.isProxy) flow = undefined;
-        if (!flow) {
-            let creating = creatingFlows.get(endpoint);
-            if (!creating) {
-                creating = (async () => {
-                    let config = dotNotationToObject(await server.config.query('udp') || {}, structuredClone(udp.config));
-                    config = await server.evaluate({ executeAST: config });
-                    for await (const destination of resolveProxyDestinations(server, config.proxy)) {
-                        if (closing || cordoned || !sockets.has(listener)) return null;
-                        if (destination.uuid === server.id) {
-                            if (!server.state?.isProxy) return { local: true };
-                            continue;
-                        }
-                        const family = isIP(destination.ip);
-                        if (!destination.uuid || !family) continue;
-                        const existing = associations.get(endpoint);
-                        if (existing && existing.peer === destination.ip) return existing;
-                        const upstream = dgram.createSocket(family === 6 ? 'udp6' : 'udp4');
-                        const candidate = { upstream, listener, client, peer: destination.ip, timer: null };
-                        const timeout = Number(config.timeout) || 30000;
-                        candidate.release = () => {
-                            clearTimeout(candidate.timer);
-                            if (associations.get(endpoint) === candidate) associations.delete(endpoint);
-                            try { upstream.close(); } catch {}
-                        };
-                        candidate.touch = () => {
-                            clearTimeout(candidate.timer);
-                            candidate.timer = setTimeout(candidate.release, timeout);
-                            candidate.timer.unref?.();
-                        };
-                        upstream.on('message', response => {
-                            if (!closing && sockets.has(listener)) listener.send(response, client.port, client.address, error => {
-                                if (error) server.emit?.('udpError', error);
-                            });
-                        });
-                        upstream.on('error', error => {
-                            candidate.release();
-                            server.emit?.('udpError', error);
-                        });
-                        try {
-                            await new Promise((resolve, reject) => {
-                                upstream.once('error', reject);
-                                upstream.connect(port, destination.ip, () => {
-                                    upstream.off('error', reject);
-                                    resolve();
-                                });
-                            });
-                        } catch { candidate.release(); continue; }
-                        if (closing || cordoned || !sockets.has(listener)) {
-                            candidate.release();
-                            return null;
-                        }
-                        existing?.release();
-                        associations.set(endpoint, candidate);
-                        candidate.touch();
-                        return candidate;
+        let creating = creatingFlows.get(endpoint);
+        if (!creating) {
+            creating = (async () => {
+                let config = dotNotationToObject(await server.config.query('udp') || {}, structuredClone(udp.config));
+                config = await server.evaluate({ executeAST: config });
+                for await (const destination of resolveProxyDestinations(server, config.proxy)) {
+                    if (closing || cordoned || !sockets.has(listener)) return null;
+                    if (destination.uuid === server.id) {
+                        if (!server.state?.isProxy) return { local: true };
+                        continue;
                     }
-                    return null;
-                })();
-                creatingFlows.set(endpoint, creating);
-            }
-            try { flow = await creating; }
-            finally { if (creatingFlows.get(endpoint) === creating) creatingFlows.delete(endpoint); }
+                    const family = isIP(destination.ip);
+                    if (!destination.uuid || !family) continue;
+                    const existing = associations.get(endpoint);
+                    if (existing && existing.ip === destination.ip) return existing;
+                    const upstream = dgram.createSocket(family === 6 ? 'udp6' : 'udp4');
+                    const candidate = { upstream, listener, client, ip: destination.ip, timer: null };
+                    const timeout = Number(config.timeout) || 30000;
+                    candidate.release = () => {
+                        clearTimeout(candidate.timer);
+                        if (associations.get(endpoint) === candidate) associations.delete(endpoint);
+                        try { upstream.close(); } catch {}
+                    };
+                    candidate.touch = () => {
+                        clearTimeout(candidate.timer);
+                        candidate.timer = setTimeout(candidate.release, timeout);
+                        candidate.timer.unref?.();
+                    };
+                    upstream.on('message', response => {
+                        if (!closing && sockets.has(listener)) listener.send(response, client.port, client.address, error => {
+                            if (error) server.emit?.('udpError', error);
+                        });
+                    });
+                    upstream.on('error', error => {
+                        candidate.release();
+                        server.emit?.('udpError', error);
+                    });
+                    try {
+                        await new Promise((resolve, reject) => {
+                            upstream.once('error', reject);
+                            upstream.connect(port, destination.ip, () => {
+                                upstream.off('error', reject);
+                                resolve();
+                            });
+                        });
+                    } catch { candidate.release(); continue; }
+                    if (closing || cordoned || !sockets.has(listener)) {
+                        candidate.release();
+                        return null;
+                    }
+                    existing?.release();
+                    associations.set(endpoint, candidate);
+                    candidate.touch();
+                    return candidate;
+                }
+                return null;
+            })();
+            creatingFlows.set(endpoint, creating);
         }
+        let flow;
+        try { flow = await creating; }
+        finally { if (creatingFlows.get(endpoint) === creating) creatingFlows.delete(endpoint); }
         if (!flow || closing || cordoned || !sockets.has(listener)) return;
         if (flow.local) {
             if (!server.state?.isProxy) nativeEmit.call(listener, 'message', packet, client);
