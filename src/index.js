@@ -1,10 +1,21 @@
+import { dotNotationToObject } from '@cocreate/utils';
+import { isIP } from 'node:net';
 import dgram from 'node:dgram';
 import os from 'node:os';
 import { lookup } from 'node:dns/promises';
 
 const DEFAULT_CONFIG = {
     enabled: true,
-    proxy: { timeout: 30000, filter: { query: { 'primary.status': 'running' }, sort: [{ key: 'uuid', direction: 'asc' }], limit: 0 } }
+    timeout: 30000,
+    proxy: [
+        { execute: 'db.object.read', array: 'servers', filter: {
+            query: { uuid: '$server.id', 'state.isProxy': false, 'primary.status': 'running' }, limit: 1
+        } },
+        { execute: 'db.object.read', array: 'servers', filter: {
+            query: { 'state.isProxy': false, 'primary.status': 'running' },
+            sort: [{ key: 'uuid', direction: 'asc' }], limit: 0
+        } }
+    ]
 };
 
 function getRouteAddress(type, host) {
@@ -37,11 +48,23 @@ function getUnambiguousLocalIP() {
     return new Set(addresses).size === 1 ? addresses[0] : null;
 }
 
-async function loadPeers(server, filter) {
-    const response = await server.db.execute({ execute: 'db.object.read', array: 'servers', filter,
-        organizationId: server.organizationId, host: server.host });
-    return (response?.object || []).filter(peer => peer.uuid && peer.uuid !== server.id && peer.ip &&
-        !peer.state?.isDNS && !peer.state?.isProxy).map(peer => peer.ip);
+async function resolveConfig(server, config) {
+    const dynamic = await server.config?.query?.('udp');
+    const combined = dotNotationToObject(dynamic || {}, structuredClone(config));
+    if (typeof server.evaluate !== 'function') throw new Error('UDP routing requires Evaluate.');
+    return server.evaluate({ executeAST: combined });
+}
+
+async function* destinations(server, proxy) {
+    if (!Array.isArray(proxy)) throw new TypeError('UDP proxy configuration must be an array.');
+    for (const query of proxy) {
+        if (!query || typeof query !== 'object' || Array.isArray(query))
+            throw new TypeError('UDP proxy query must be an execution envelope.');
+        const response = await server.db.execute(query);
+        if (response?.success === false || response?.error?.length) throw new Error('UDP routing query failed.');
+        const rows = Array.isArray(response?.object) ? response.object : [response?.object];
+        for (const row of rows) if (row && typeof row === 'object') yield row;
+    }
 }
 
 /** Initialize native UDP sockets and make them available by port on server.udp. */
@@ -51,10 +74,7 @@ async function init(server) {
         await getRouteAddress('udp4', '1.1.1.1') ||
         await getRouteAddress('udp6', '2606:4700:4700::1111') ||
         getUnambiguousLocalIP();
-    const configuredProxy = server.config?.get?.('isProxy');
-    if (server.isProxy == null && configuredProxy != null)
-        server.isProxy = configuredProxy === true || configuredProxy === 'true';
-    const config = { ...DEFAULT_CONFIG, ...server.config?.get?.('udp') };
+    const config = dotNotationToObject(structuredClone(server.config?.get?.('udp') || {}), structuredClone(DEFAULT_CONFIG));
     const enabled = (server.isWorker ?? true) && config.enabled !== false;
     const api = { config, enabled };
     if (!enabled) return api;
@@ -65,7 +85,6 @@ async function init(server) {
     const creatingFlows = new Map();
     let closing = false;
     let cordoned = false;
-    let peerCursor = 0;
 
     const onCordon = ({ value }) => { cordoned = Boolean(value); };
     if (typeof server.on === 'function') server.on('state.cordon', onCordon);
@@ -133,61 +152,96 @@ async function init(server) {
         const nativeEmit = socket.emit;
         socket.emit = function (event, ...args) {
             if (event === 'message' && cordoned) return true;
-            if (event === 'message' && (server.isProxy === true || (server.isProxy !== false && server.state?.isProxy))) {
-                void forward(socket, args[0], args[1], key).catch(error => server.emit?.('udpError', error));
+            if (event === 'message') {
+                void forward(socket, args[0], args[1], key, nativeEmit).catch(error => server.emit?.('udpError', error));
                 return true;
             }
             return nativeEmit.call(this, event, ...args);
         };
-        socket.once('close', () => { sockets.delete(socket); delete api[key]; });
+        socket.once('close', () => {
+            sockets.delete(socket);
+            delete api[key];
+            for (const flow of associations.values()) if (flow.listener === socket) flow.release();
+        });
         socket.on('error', error => server.emit?.('udpError', error));
         return socket;
     }
 
-    async function forward(listener, packet, client, port) {
+    async function forward(listener, packet, client, port, nativeEmit) {
         const endpoint = `${port}|${client.address}|${client.port}|${client.family}`;
+        if (closing || cordoned || !sockets.has(listener)) return;
         let flow = associations.get(endpoint);
+        // On recovery, new datagrams use the routing policy again.
+        if (flow && !server.state?.isProxy) flow = undefined;
         if (!flow) {
             let creating = creatingFlows.get(endpoint);
             if (!creating) {
                 creating = (async () => {
-                    const config = await server.config?.query?.('udp');
-                    const proxy = { ...DEFAULT_CONFIG.proxy, ...(config?.proxy || {}) };
-                    const peers = await loadPeers(server, proxy.filter);
-                    if (!peers.length || closing) return null;
-                    const upstream = dgram.createSocket({ type: client.family === 'IPv6' ? 'udp6' : 'udp4', reuseAddr: true });
-                    flow = { upstream, listener, client, timer: null };
-                    associations.set(endpoint, flow);
-                    upstream.on('message', response => listener.send(response, client.port, client.address, error => {
-                        if (error) server.emit?.('udpError', error);
-                    }));
-                    upstream.on('error', error => server.emit?.('udpError', error));
-                    const timeout = Number(proxy.timeout) || 30000;
-                    const release = () => {
-                        if (associations.get(endpoint) !== flow) return;
-                        associations.delete(endpoint);
-                        try { upstream.close(); } catch {}
-                    };
-                    flow.release = release;
-                    flow.touch = () => { clearTimeout(flow.timer); flow.timer = setTimeout(release, timeout); flow.timer.unref?.(); };
-                    flow.touch();
-                    try {
-                        await new Promise((resolve, reject) => {
-                            upstream.once('error', reject);
-                            upstream.bind(0, () => { upstream.off('error', reject); resolve(); });
+                    const policy = await resolveConfig(server, config);
+                    for await (const destination of destinations(server, policy.proxy)) {
+                        if (closing || cordoned || !sockets.has(listener)) return null;
+                        if (destination.uuid === server.id) {
+                            if (!server.state?.isProxy) return { local: true };
+                            continue;
+                        }
+                        const family = isIP(destination.ip);
+                        if (!destination.uuid || !family) continue;
+                        const existing = associations.get(endpoint);
+                        if (existing && existing.peer === destination.ip) return existing;
+                        const upstream = dgram.createSocket(family === 6 ? 'udp6' : 'udp4');
+                        const candidate = { upstream, listener, client, peer: destination.ip, timer: null };
+                        const timeout = Number(policy.timeout) || 30000;
+                        candidate.release = () => {
+                            clearTimeout(candidate.timer);
+                            if (associations.get(endpoint) === candidate) associations.delete(endpoint);
+                            try { upstream.close(); } catch {}
+                        };
+                        candidate.touch = () => {
+                            clearTimeout(candidate.timer);
+                            candidate.timer = setTimeout(candidate.release, timeout);
+                            candidate.timer.unref?.();
+                        };
+                        upstream.on('message', response => {
+                            if (!closing && sockets.has(listener)) listener.send(response, client.port, client.address, error => {
+                                if (error) server.emit?.('udpError', error);
+                            });
                         });
-                    } catch (error) { release(); throw error; }
-                    flow.peer = peers[peerCursor++ % peers.length];
-                    return flow;
+                        upstream.on('error', error => {
+                            candidate.release();
+                            server.emit?.('udpError', error);
+                        });
+                        try {
+                            await new Promise((resolve, reject) => {
+                                upstream.once('error', reject);
+                                upstream.connect(port, destination.ip, () => {
+                                    upstream.off('error', reject);
+                                    resolve();
+                                });
+                            });
+                        } catch { candidate.release(); continue; }
+                        if (closing || cordoned || !sockets.has(listener)) {
+                            candidate.release();
+                            return null;
+                        }
+                        existing?.release();
+                        associations.set(endpoint, candidate);
+                        candidate.touch();
+                        return candidate;
+                    }
+                    return null;
                 })();
                 creatingFlows.set(endpoint, creating);
             }
             try { flow = await creating; }
             finally { if (creatingFlows.get(endpoint) === creating) creatingFlows.delete(endpoint); }
-            if (!flow) return;
+        }
+        if (!flow || closing || cordoned || !sockets.has(listener)) return;
+        if (flow.local) {
+            if (!server.state?.isProxy) nativeEmit.call(listener, 'message', packet, client);
+            return;
         }
         flow.touch();
-        flow.upstream.send(packet, port, flow.peer, error => { if (error) server.emit?.('udpError', error); });
+        flow.upstream.send(packet, error => { if (error) server.emit?.('udpError', error); });
     }
 
     server.udp = api;
