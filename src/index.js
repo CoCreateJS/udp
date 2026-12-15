@@ -48,22 +48,11 @@ function getUnambiguousLocalIP() {
     return new Set(addresses).size === 1 ? addresses[0] : null;
 }
 
-async function resolveConfig(server, config) {
-    const dynamic = await server.config?.query?.('udp');
-    const combined = dotNotationToObject(dynamic || {}, structuredClone(config));
-    if (typeof server.evaluate !== 'function') throw new Error('UDP routing requires Evaluate.');
-    return server.evaluate({ executeAST: combined });
-}
-
 async function* destinations(server, proxy) {
-    if (!Array.isArray(proxy)) throw new TypeError('UDP proxy configuration must be an array.');
     for (const query of proxy) {
-        if (!query || typeof query !== 'object' || Array.isArray(query))
-            throw new TypeError('UDP proxy query must be an execution envelope.');
         const response = await server.db.execute(query);
         if (response?.success === false || response?.error?.length) throw new Error('UDP routing query failed.');
-        const rows = Array.isArray(response?.object) ? response.object : [response?.object];
-        for (const row of rows) if (row && typeof row === 'object') yield row;
+        yield* response.object || [];
     }
 }
 
@@ -172,12 +161,13 @@ async function init(server) {
         if (closing || cordoned || !sockets.has(listener)) return;
         let flow = associations.get(endpoint);
         // On recovery, new datagrams use the routing policy again.
-        if (flow && !server.state?.isProxy) flow = undefined;
+        if (!server.state?.isProxy) flow = undefined;
         if (!flow) {
             let creating = creatingFlows.get(endpoint);
             if (!creating) {
                 creating = (async () => {
-                    const policy = await resolveConfig(server, config);
+                    let policy = dotNotationToObject(await server.config.query('udp') || {}, structuredClone(config));
+                    policy = await server.evaluate({ executeAST: policy });
                     for await (const destination of destinations(server, policy.proxy)) {
                         if (closing || cordoned || !sockets.has(listener)) return null;
                         if (destination.uuid === server.id) {
@@ -248,8 +238,7 @@ async function init(server) {
     const close = () => {
         closing = true;
         if (typeof server.off === 'function') server.off('state.cordon', onCordon);
-        for (const flow of associations.values()) { clearTimeout(flow.timer); try { flow.upstream.close(); } catch {} }
-        associations.clear();
+        for (const flow of associations.values()) flow.release();
         for (const socket of temporarySockets) { try { socket.close(); } catch {} }
         return Promise.all([...sockets].map(socket => new Promise(resolve => {
             if (socket.closed) return resolve();
