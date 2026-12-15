@@ -4,7 +4,7 @@ import dgram from 'node:dgram';
 import os from 'node:os';
 import { lookup } from 'node:dns/promises';
 
-const DEFAULT_CONFIG = {
+const DEFAULT_UDP_CONFIG = {
     enabled: true,
     timeout: 30000,
     proxy: [
@@ -48,7 +48,7 @@ function getUnambiguousLocalIP() {
     return new Set(addresses).size === 1 ? addresses[0] : null;
 }
 
-async function* destinations(server, proxy) {
+async function* resolveProxyDestinations(server, proxy) {
     for (const query of proxy) {
         const response = await server.db.execute(query);
         if (response?.success === false || response?.error?.length) throw new Error('UDP routing query failed.');
@@ -63,11 +63,11 @@ async function init(server) {
         await getRouteAddress('udp4', '1.1.1.1') ||
         await getRouteAddress('udp6', '2606:4700:4700::1111') ||
         getUnambiguousLocalIP();
-    const config = dotNotationToObject(structuredClone(server.config?.get?.('udp') || {}), structuredClone(DEFAULT_CONFIG));
-    const enabled = (server.isWorker ?? true) && config.enabled !== false;
-    const api = { config, enabled };
-    if (!enabled) return api;
-    Object.assign(api, { createServer, send });
+    const udpConfig = dotNotationToObject(structuredClone(server.config?.get?.('udp') || {}), structuredClone(DEFAULT_UDP_CONFIG));
+    const enabled = (server.isWorker ?? true) && udpConfig.enabled !== false;
+    const udp = { config: udpConfig, enabled };
+    if (!enabled) return udp;
+    Object.assign(udp, { createServer, send });
     const sockets = new Set();
     const temporarySockets = new Set();
     const associations = new Map();
@@ -133,11 +133,11 @@ async function init(server) {
     function createServer(port, options = {}) {
         const key = Number(port);
         if (!Number.isInteger(key) || key < 0 || key > 65535) throw new RangeError('UDP port must be an integer from 0 to 65535.');
-        if (Object.hasOwn(api, key)) throw new Error(`UDP socket already registered for port ${key}.`);
+        if (Object.hasOwn(udp, key)) throw new Error(`UDP socket already registered for port ${key}.`);
         const socketOptions = typeof options === 'string' ? options : { type: options.type || 'udp4', ...options };
         const socket = dgram.createSocket(socketOptions);
         sockets.add(socket);
-        Object.defineProperty(api, key, { value: socket, enumerable: true, configurable: true });
+        Object.defineProperty(udp, key, { value: socket, enumerable: true, configurable: true });
         const nativeEmit = socket.emit;
         socket.emit = function (event, ...args) {
             if (event === 'message' && cordoned) return true;
@@ -149,7 +149,7 @@ async function init(server) {
         };
         socket.once('close', () => {
             sockets.delete(socket);
-            delete api[key];
+            delete udp[key];
             for (const flow of associations.values()) if (flow.listener === socket) flow.release();
         });
         socket.on('error', error => server.emit?.('udpError', error));
@@ -166,9 +166,9 @@ async function init(server) {
             let creating = creatingFlows.get(endpoint);
             if (!creating) {
                 creating = (async () => {
-                    let policy = dotNotationToObject(await server.config.query('udp') || {}, structuredClone(config));
-                    policy = await server.evaluate({ executeAST: policy });
-                    for await (const destination of destinations(server, policy.proxy)) {
+                    let config = dotNotationToObject(await server.config.query('udp') || {}, structuredClone(udp.config));
+                    config = await server.evaluate({ executeAST: config });
+                    for await (const destination of resolveProxyDestinations(server, config.proxy)) {
                         if (closing || cordoned || !sockets.has(listener)) return null;
                         if (destination.uuid === server.id) {
                             if (!server.state?.isProxy) return { local: true };
@@ -180,7 +180,7 @@ async function init(server) {
                         if (existing && existing.peer === destination.ip) return existing;
                         const upstream = dgram.createSocket(family === 6 ? 'udp6' : 'udp4');
                         const candidate = { upstream, listener, client, peer: destination.ip, timer: null };
-                        const timeout = Number(policy.timeout) || 30000;
+                        const timeout = Number(config.timeout) || 30000;
                         candidate.release = () => {
                             clearTimeout(candidate.timer);
                             if (associations.get(endpoint) === candidate) associations.delete(endpoint);
@@ -234,7 +234,7 @@ async function init(server) {
         flow.upstream.send(packet, error => { if (error) server.emit?.('udpError', error); });
     }
 
-    server.udp = api;
+    server.udp = udp;
     const close = () => {
         closing = true;
         if (typeof server.off === 'function') server.off('state.cordon', onCordon);
@@ -245,9 +245,9 @@ async function init(server) {
             try { socket.close(resolve); } catch { resolve(); }
         })));
     };
-    api.close = close;
+    udp.close = close;
     (server.shutdownHandlers ??= new Set()).add(close);
-    return api;
+    return udp;
 }
 
 export default { init };
