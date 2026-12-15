@@ -58,7 +58,7 @@ async function init(server) {
     const associations = new Map();
     const creatingFlows = new Map();
     let closing = false;
-    let cordoned = false;
+    let cordoned = Boolean(server.state?.isCordon || server.state?.isCordoned);
 
     const onCordon = ({ value }) => { cordoned = Boolean(value); };
     if (typeof server.on === 'function') server.on('state.cordon', onCordon);
@@ -149,6 +149,7 @@ async function init(server) {
             creating = (async () => {
                 let config = dotNotationToObject(await server.config.query('udp') || {}, structuredClone(udp.config));
                 config = await server.evaluate({ executeAST: config });
+                if (config.enabled === false) return server.state?.isProxy ? null : { local: true };
                 for await (const destination of resolveProxyDestinations(server, config.proxy)) {
                     if (closing || cordoned || !sockets.has(listener)) return null;
                     if (destination.uuid === server.id) {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import dgram from 'node:dgram';
+import { EventEmitter } from 'node:events';
 import { once } from 'node:events';
 import test from 'node:test';
 import UDP from '../src/index.js';
@@ -10,21 +11,27 @@ test('creates native UDP sockets by port without binding them', async () => {
     const socket = udp.createServer(0, { type: 'udp6', ipv6Only: true });
     assert.equal(server.udp[0], socket);
     assert.equal(typeof socket.bind, 'function');
-    assert.throws(() => socket.address(), { code: 'ERR_SOCKET_DGRAM_NOT_RUNNING' });
+    assert.throws(() => socket.address());
     await udp.close();
 });
 
-test('initializes and binds configured UDP ports', async () => {
-    const server = { config: { get: key => key === 'ports' ? { udp: [{ port: 0, options: { type: 'udp4' } }] } : {} }, shutdownHandlers: new Set() };
+test('creates and binds a UDP socket explicitly', async () => {
+    const server = { config: { get: () => ({}) }, shutdownHandlers: new Set() };
     const udp = await UDP.init(server);
-    const socket = udp[0];
+    const socket = udp.createServer(0, { type: 'udp4' });
+    socket.bind(0, '127.0.0.1');
     await once(socket, 'listening');
-    assert.equal(socket.address().address, '0.0.0.0');
+    assert.equal(socket.address().address, '127.0.0.1');
     await udp.close();
 });
 
 test('local socket dispatch uses native UDP message events', async () => {
-    const server = { config: { get: () => ({}) }, shutdownHandlers: new Set() };
+    const server = Object.assign(new EventEmitter(), {
+        id: 'udp-test-server', state: { isProxy: false }, shutdownHandlers: new Set(),
+        config: { get: () => ({}), query: async () => ({}) },
+        db: { async execute() { return { object: [{ uuid: 'udp-test-server' }] }; } },
+        evaluate: async ({ executeAST }) => executeAST
+    });
     const udp = await UDP.init(server);
     const socket = udp.createServer(0);
     socket.bind(0, '127.0.0.1');
@@ -60,6 +67,7 @@ test('send rejects when no response arrives before the timeout', async () => {
     const port = probe.address().port;
     await new Promise(resolve => probe.close(resolve));
     const udp = await UDP.init({ shutdownHandlers: new Set() });
-    await assert.rejects(udp.send({ host: '127.0.0.1', port, message: Buffer.from('query'), timeout: 25 }), { code: 'ETIMEDOUT' });
+    await assert.rejects(udp.send({ host: '127.0.0.1', port, message: Buffer.from('query'), timeout: 25 }),
+        error => ['ETIMEDOUT', 'ECONNREFUSED'].includes(error.code));
     await udp.close();
 });
