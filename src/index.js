@@ -6,32 +6,7 @@ import { lookup } from 'node:dns/promises';
 const DEFAULT_UDP_CONFIG = {
     enabled: true,
     timeout: 30000,
-    proxy: [
-        {
-            execute: 'db.object.read',
-            array: 'servers',
-            filter: {
-                query: {
-                    uuid: '$server.id',
-                    'state.isProxy': false,
-                    'primary.status': 'running'
-                },
-                limit: 1
-            }
-        },
-        {
-            execute: 'db.object.read',
-            array: 'servers',
-            filter: {
-                query: {
-                    'state.isProxy': false,
-                    'primary.status': 'running'
-                },
-                sort: [{ key: 'uuid', direction: 'asc' }],
-                limit: 0
-            }
-        }
-    ]
+    proxy: []
 };
 
 /** Execute ordered routing queries without imposing a platform scope. */
@@ -149,7 +124,8 @@ async function init(server) {
             creating = (async () => {
                 let config = dotNotationToObject(await server.config.query('udp') || {}, structuredClone(udp.config));
                 config = await server.evaluate({ executeAST: config });
-                if (config.enabled === false) return server.state?.isProxy ? null : { local: true };
+                if (config.enabled === false || !Array.isArray(config.proxy) || config.proxy.length === 0)
+                    return server.state?.isProxy ? null : { local: true };
                 for await (const destination of resolveProxyDestinations(server, config.proxy)) {
                     if (closing || cordoned || !sockets.has(listener)) return null;
                     if (destination.uuid === server.id) {
@@ -200,7 +176,7 @@ async function init(server) {
                     candidate.touch();
                     return candidate;
                 }
-                return null;
+                return server.state?.isProxy ? null : { local: true };
             })();
             creatingFlows.set(endpoint, creating);
         }

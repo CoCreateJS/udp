@@ -21,7 +21,7 @@ const response = await server.udp.send({
 });
 ```
 
-When the server is in proxy state, the module forwards datagrams to discovered worker peers and associates each client endpoint with an upstream socket. Responses return to that endpoint. `udp.proxy.timeout` controls flow inactivity cleanup (default 30 seconds); `udp.proxy.filter` selects eligible server peers.
+When `udp.proxy` contains ordered database query envelopes, the module forwards datagrams to eligible peers and associates each client endpoint with an upstream socket. Responses return to that endpoint. With no proxy queries, or no eligible destination, a non-proxy server handles the datagram locally. A proxy-state server drops datagrams when it has no eligible destination. `udp.timeout` controls flow inactivity cleanup (default 30 seconds).
 
 The UDP module registers shutdown cleanup for all its sockets, including sockets created later by consumers. DNS is a consumer and registers its own port 53 socket and DNS message handler.
 

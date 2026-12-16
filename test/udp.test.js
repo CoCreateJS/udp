@@ -8,6 +8,7 @@ import UDP from '../src/index.js';
 test('creates native UDP sockets by port without binding them', async () => {
     const server = { config: { get: key => key === 'ports' ? {} : {} }, shutdownHandlers: new Set() };
     const udp = await UDP.init(server);
+    assert.deepEqual(Object.keys(udp).filter(key => /^\d+$/.test(key)), [], 'init creates no port listeners');
     const socket = udp.createServer(0, { type: 'udp6', ipv6Only: true });
     assert.equal(server.udp[0], socket);
     assert.equal(typeof socket.bind, 'function');
@@ -26,10 +27,11 @@ test('creates and binds a UDP socket explicitly', async () => {
 });
 
 test('local socket dispatch uses native UDP message events', async () => {
+    let dbQueries = 0;
     const server = Object.assign(new EventEmitter(), {
         id: 'udp-test-server', state: { isProxy: false }, shutdownHandlers: new Set(),
         config: { get: () => ({}), query: async () => ({}) },
-        db: { async execute() { return { object: [{ uuid: 'udp-test-server' }] }; } },
+        db: { async execute() { dbQueries++; return { object: [{ uuid: 'udp-test-server' }] }; } },
         evaluate: async ({ executeAST }) => executeAST
     });
     const udp = await UDP.init(server);
@@ -41,6 +43,34 @@ test('local socket dispatch uses native UDP message events', async () => {
     sender.send(Buffer.from('payload'), socket.address().port, '127.0.0.1');
     const [message] = await received;
     assert.equal(message.toString(), 'payload');
+    assert.equal(dbQueries, 0, 'no proxy query is executed without proxy config');
+    sender.close();
+    await udp.close();
+});
+
+test('configured proxy queries are used before local UDP dispatch', async () => {
+    let dbQueries = 0;
+    const proxy = [{ execute: 'db.object.read', array: 'servers' }];
+    const server = Object.assign(new EventEmitter(), {
+        id: 'udp-proxy-test-server', state: { isProxy: false }, shutdownHandlers: new Set(),
+        config: { get: key => key === 'udp' ? { proxy } : {}, query: async () => ({}) },
+        db: { async execute(query) {
+            dbQueries++;
+            assert.deepEqual(query, proxy[0]);
+            return { object: [{ uuid: 'udp-proxy-test-server' }] };
+        } },
+        evaluate: async ({ executeAST }) => executeAST
+    });
+    const udp = await UDP.init(server);
+    const socket = udp.createServer(0);
+    socket.bind(0, '127.0.0.1');
+    await once(socket, 'listening');
+    const received = once(socket, 'message');
+    const sender = dgram.createSocket('udp4');
+    sender.send(Buffer.from('proxied-payload'), socket.address().port, '127.0.0.1');
+    const [message] = await received;
+    assert.equal(message.toString(), 'proxied-payload');
+    assert.equal(dbQueries, 1, 'configured proxy query executes once for the client flow');
     sender.close();
     await udp.close();
 });
