@@ -5,12 +5,12 @@ import { lookup } from 'node:dns/promises';
 
 const DEFAULT_UDP_CONFIG = {
     enabled: true,
-    timeout: 30000,
-    proxy: []
+    timeout: 30000
 };
 
 /** Execute ordered routing queries without imposing a platform scope. */
 export async function* resolveProxyDestinations(server, proxy) {
+    if (!Array.isArray(proxy)) return;
     for (const query of proxy) {
         const response = await server.db.execute(query);
         if (response?.success === false || response?.error?.length) throw new Error('UDP routing query failed.');
